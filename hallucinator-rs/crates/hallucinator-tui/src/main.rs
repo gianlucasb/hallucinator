@@ -1093,19 +1093,11 @@ async fn main() -> anyhow::Result<()> {
             maybe_event = event_rx.recv() => {
                 match maybe_event {
                     Some(backend_event) => {
-                        // Persist paper results on completion
-                        if let tui_event::BackendEvent::PaperComplete { paper_index, .. } = &backend_event
-                            && let Some(ref dir) = run_dir {
-                                let pi = *paper_index;
-                                if let Some(paper) = app.papers.get(pi) {
-                                    let rs = app.ref_states.get(pi).map(|v| v.as_slice()).unwrap_or(&[]);
-                                    persistence::save_paper_results(dir, pi, paper, rs);
-                                }
-                            }
-                        app.handle_backend_event(backend_event);
-                        // Drain any additional queued backend events
+                        handle_and_persist(&mut app, backend_event, run_dir.as_deref());
+                        // Drain any additional queued backend events; each
+                        // PaperComplete must be persisted, not just the first.
                         while let Ok(evt) = event_rx.try_recv() {
-                            app.handle_backend_event(evt);
+                            handle_and_persist(&mut app, evt, run_dir.as_deref());
                         }
                     }
                     None => {
@@ -1714,5 +1706,61 @@ fn format_bytes_fn(bytes: f64) -> String {
         format!("{:.1} MB", bytes / 1024.0 / 1024.0)
     } else {
         format!("{:.2} GB", bytes / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+/// Apply a backend event to the app and, if it completes a paper, persist
+/// that paper's results to the run directory.
+fn handle_and_persist(
+    app: &mut app::App,
+    event: tui_event::BackendEvent,
+    run_dir: Option<&std::path::Path>,
+) {
+    let completed = match &event {
+        tui_event::BackendEvent::PaperComplete { paper_index, .. } => Some(*paper_index),
+        _ => None,
+    };
+    app.handle_backend_event(event);
+    if let (Some(pi), Some(dir)) = (completed, run_dir)
+        && let Some(paper) = app.papers.get(pi)
+    {
+        let rs = app.ref_states.get(pi).map(|v| v.as_slice()).unwrap_or(&[]);
+        persistence::save_paper_results(dir, pi, paper, rs);
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    /// Regression test for #336: every PaperComplete must be persisted, including
+    /// ones that arrive in the same event-loop iteration (the drained batch).
+    #[test]
+    fn every_completed_paper_is_persisted() {
+        let dir = std::env::temp_dir().join(format!("hallucinator-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let names: Vec<String> = (0..5).map(|i| format!("p{i}.pdf")).collect();
+        let mut app = app::App::new(names, theme::Theme::hacker());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..5 {
+            tx.send(tui_event::BackendEvent::PaperComplete { paper_index: i })
+                .unwrap();
+        }
+        // Mirror the main loop: one recv, then drain the rest.
+        let first = rx.try_recv().unwrap();
+        handle_and_persist(&mut app, first, Some(&dir));
+        while let Ok(evt) = rx.try_recv() {
+            handle_and_persist(&mut app, evt, Some(&dir));
+        }
+
+        for i in 0..5 {
+            assert!(
+                dir.join(format!("paper_{i}.json")).exists(),
+                "paper_{i}.json missing"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
