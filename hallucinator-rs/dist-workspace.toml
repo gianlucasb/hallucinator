@@ -30,3 +30,9 @@ msvc-crt-static = false
 [dist.dependencies.apt]
 libfontconfig1-dev = '*'
 libclang-dev = '*'
+
+# dist's default runner for aarch64-apple-darwin (macos-14) is rejected by
+# GitHub ("macos-14-arm64-us-default is not supported"), which cancels the
+# release build. Pin a supported Apple Silicon runner.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
