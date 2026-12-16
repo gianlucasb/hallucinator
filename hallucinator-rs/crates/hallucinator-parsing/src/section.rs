@@ -229,7 +229,7 @@ fn strip_page_headers(text: &str) -> String {
     // CCS
     static CCS_HEADER: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
-            r"(?m)^\s*(?:\d+\s+)?(?:ACM\s+)?(?:Conference\s+on\s+Computer\s+and\s+Communications\s+Security|CCS)(?:\s+['']?\d{2,4})?(?:\s+\d+)?\s*$"
+            r"(?m)^\s*(?:\d+\s+)?(?:ACM\s+)?(?:Conference\s+on\s+Computer\s+and\s+Communications\s+Security|CCS)(?:\s+['\u{2018}\u{2019}]?\d{2,4})?(?:\s+\d+)?\s*$"
         ).unwrap()
     });
 
@@ -238,7 +238,7 @@ fn strip_page_headers(text: &str) -> String {
     //           "CHI '24, May 11-16, 2024, Honolulu, HI, USA"
     static ACM_CONF_HEADER: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
-            r"(?m)(?:ASIA\s+CCS|CHI|UIST|CSCW|MobiSys|MobiCom|SenSys|UbiComp|IMC|SIGCOMM|SOSP|OSDI|PLDI|POPL|ICSE|FSE|ASE|ISSTA|WWW|KDD|SIGIR|SIGMOD|VLDB|ICML|NeurIPS|ICLR|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL)\s*['']?\d{2}(?:,\s*(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}[–-]\d{1,2},\s*\d{4})?,\s*[A-Za-z\s,.]+"
+            r"(?m)(?:ASIA\s+CCS|CHI|UIST|CSCW|MobiSys|MobiCom|SenSys|UbiComp|IMC|SIGCOMM|SOSP|OSDI|PLDI|POPL|ICSE|FSE|ASE|ISSTA|WWW|KDD|SIGIR|SIGMOD|VLDB|ICML|NeurIPS|ICLR|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL)\s*['\u{2018}\u{2019}]?\d{2}(?:,\s*(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}[–-]\d{1,2},\s*\d{4})?,\s*[A-Za-z \t,.]+"
         ).unwrap()
     });
 
@@ -250,6 +250,13 @@ fn strip_page_headers(text: &str) -> String {
             r"(?m)[A-Z]\.\s*[A-Za-z]+(?:,\s*[A-Z]\.\s*[A-Za-z]+)*(?:,\s*and\s+[A-Z]\.\s*[A-Za-z]+)?(?:ASIA\s+CCS|CHI|WWW|CCS)"
         ).unwrap()
     });
+
+    // Anonymized acmart submissions (`\\documentclass[...,anonymous]{acmart}`)
+    // print "Anon." as the short author list in the even-page running header.
+    // Only a line consisting of nothing but "Anon." (optionally with a page
+    // number) is removed, so an inline "Anon. 2020. Title..." citation is safe.
+    static ANON_HEADER: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?m)^[ \t]*Anon\.[ \t]*(?:\d{1,4}[ \t]*)?$").unwrap());
 
     // Thesis/book running headers: "Bibliography" or "References" repeated at the
     // top of each page, adjacent to a page number. Two orderings:
@@ -342,6 +349,7 @@ fn strip_page_headers(text: &str) -> String {
     result = CCS_HEADER.replace_all(&result, "\n").to_string();
     result = ACM_CONF_HEADER.replace_all(&result, "\n").to_string();
     result = ACM_AUTHOR_HEADER.replace_all(&result, "\n").to_string();
+    result = ANON_HEADER.replace_all(&result, "").to_string();
     result = THESIS_RUNNING_HEADER.replace_all(&result, "\n").to_string();
     result = ACM_PLACEHOLDER_HEADER
         .replace_all(&result, "\n")
@@ -1403,6 +1411,43 @@ mod tests {
             !stripped3.contains("References"),
             "Should strip References running header: {}",
             stripped3
+        );
+    }
+
+    #[test]
+    fn test_strip_page_headers_typographic_apostrophe_conf_line() {
+        // Real acmart header uses U+2019; the ASCII variant must still work.
+        for apos in ["\u{2019}", "'", "\u{2018}"] {
+            let text = format!(
+                "[5] A. Author. 2020. A title that\nASIA CCS {apos}26, June 01\u{2013}05, 2026, Bangalore, India\ncontinues here. In Proc.\n"
+            );
+            let stripped = strip_page_headers(&text);
+            assert!(
+                !stripped.contains("Bangalore"),
+                "conf header with {apos:?} not stripped: {stripped}"
+            );
+            assert!(stripped.contains("A title that") && stripped.contains("continues here"));
+        }
+        // CCS running header with a typographic apostrophe.
+        let text = "before\nCCS \u{2019}25\nafter\n";
+        assert!(!strip_page_headers(text).contains("CCS"));
+    }
+
+    #[test]
+    fn test_strip_page_headers_anon_short_author() {
+        let text = concat!(
+            "[7] B. Writer, C. Coder. 2021. A study of\n",
+            "Anon.\n",
+            "things. In Proc. of Somewhere.\n",
+            "[8] Anon. 2020. An inline anonymous citation. Tech report.\n",
+        );
+        let stripped = strip_page_headers(text);
+        assert!(!stripped.lines().any(|l| l.trim() == "Anon."), "{stripped}");
+        assert!(stripped.contains("A study of"));
+        assert!(stripped.contains("things. In Proc."));
+        assert!(
+            stripped.contains("Anon. 2020. An inline anonymous citation"),
+            "inline Anon. citation must survive: {stripped}"
         );
     }
 
