@@ -342,26 +342,7 @@ pub fn validate_authors_with_source(
             && !found_authors.iter().any(|a| is_non_person(a))
             && !record_looks_corrupt(found_authors)
         {
-            let found_tokens: HashSet<String> =
-                found_authors.iter().flat_map(|a| name_tokens(a)).collect();
-            let token_phantoms = ref_authors
-                .iter()
-                .filter(|a| {
-                    let Some(toks) = judged_tokens(a) else {
-                        return false;
-                    };
-                    let hit = |t: &String| {
-                        found_tokens.contains(t)
-                            || (t.chars().count() >= 5
-                                && found_tokens
-                                    .iter()
-                                    .any(|f| f.chars().count() >= 5 && within_one_edit(t, f)))
-                    };
-                    // Also accept the name's tokens glued together
-                    // ("Das-Sarma" vs "DasSarma").
-                    !toks.iter().any(hit) && !found_tokens.contains(&toks.concat())
-                })
-                .count();
+            let token_phantoms = token_phantoms(ref_authors, found_authors).len();
             let flagged = if complete_authors {
                 token_phantoms >= 1
             } else {
@@ -548,6 +529,26 @@ const NON_PERSON_WORDS: &[&str] = &[
     "sp",
     "al",
     "et",
+    // Conference-location fragments parsed as authors ("San Diego, CA, USA",
+    // "Los Alamitos") and stray title words ("Active Learning"). Treating a
+    // real "Francisco"/"Diego" as unjudgeable only makes the guards more
+    // conservative.
+    "san",
+    "los",
+    "las",
+    "new",
+    "york",
+    "francisco",
+    "diego",
+    "jose",
+    "angeles",
+    "alamitos",
+    "california",
+    "usa",
+    "virtual",
+    "france",
+    "learning",
+    "active",
 ];
 
 /// True if the string looks like an organisation, venue or title fragment.
@@ -556,6 +557,79 @@ fn is_non_person(name: &str) -> bool {
         || name_tokens(name)
             .iter()
             .any(|t| NON_PERSON_WORDS.contains(&t.as_str()))
+}
+
+/// Cited authors with no counterpart in `found_authors`: judgeable person
+/// names (see [`judged_tokens`]) none of whose name tokens occurs in any
+/// `found_authors` name (one typo/transposition tolerated; name order,
+/// initials, punctuation, transliteration and glued/hyphenated variants
+/// ignored).
+pub(crate) fn token_phantoms<'a>(
+    ref_authors: &'a [String],
+    found_authors: &[String],
+) -> Vec<&'a String> {
+    let found_tokens: HashSet<String> = found_authors.iter().flat_map(|a| name_tokens(a)).collect();
+    ref_authors
+        .iter()
+        .filter(|a| {
+            let Some(toks) = judged_tokens(a) else {
+                return false;
+            };
+            let hit = |t: &String| {
+                found_tokens.contains(t)
+                    || (t.chars().count() >= 5
+                        && found_tokens
+                            .iter()
+                            .any(|f| f.chars().count() >= 5 && within_one_edit(t, f)))
+            };
+            // Also accept the name's tokens glued together ("Das-Sarma" vs
+            // "DasSarma").
+            !toks.iter().any(hit) && !found_tokens.contains(&toks.concat())
+        })
+        .collect()
+}
+
+/// Whether a complete-author database's roster (which already failed author
+/// validation) is authoritative evidence that the citation *adds* authors to
+/// that same paper, so that it should override a lenient verification from a
+/// truncating index (DBLP/OpenAlex) or from another source.
+///
+/// All of the following must hold:
+///  * the record is reliable (no organisations, duplicates or garbled names);
+///  * the citation covers the record: every judgeable record author has a name
+///    token in the citation. This is the "same paper" evidence, and it
+///    tolerates changed first names/initials, unlike a strict-subset test. A
+///    same-title *different* paper has disjoint authors and fails it;
+///  * the citation has at least one phantom against the record; and
+///  * every such phantom is also absent from every roster in `all_rosters`:
+///    a name any other database lists is a real co-author this record merely
+///    omitted (e.g. an arXiv version predating a co-author), not a fabrication.
+pub fn complete_roster_contradicts_citation(
+    ref_authors: &[String],
+    complete_roster: &[String],
+    all_rosters: &[&[String]],
+) -> bool {
+    if complete_roster.is_empty()
+        || complete_roster.iter().any(|a| is_non_person(a))
+        || record_looks_corrupt(complete_roster)
+    {
+        return false;
+    }
+    // The record must contain at least one judgeable person name to compare.
+    if !complete_roster.iter().any(|a| judged_tokens(a).is_some()) {
+        return false;
+    }
+    if !token_phantoms(complete_roster, ref_authors).is_empty() {
+        return false;
+    }
+    let phantoms = token_phantoms(ref_authors, complete_roster);
+    if phantoms.is_empty() {
+        return false;
+    }
+    let everyone: Vec<String> = all_rosters.iter().flat_map(|r| r.iter().cloned()).collect();
+    phantoms
+        .iter()
+        .all(|p| token_phantoms(std::slice::from_ref(*p), &everyone).len() == 1)
 }
 
 /// A record whose author list is visibly corrupt: the same author twice, or a
