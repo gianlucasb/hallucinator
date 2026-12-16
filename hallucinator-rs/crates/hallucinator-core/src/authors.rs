@@ -279,7 +279,24 @@ pub fn validate_authors_with_source(
             let phantom_count = ref_authors
                 .iter()
                 .filter(|a| {
-                    crate::cache::author_fingerprint(a).is_some_and(|fp| !found_fps.contains(&fp))
+                    let Some(fp) = crate::cache::author_fingerprint(a) else {
+                        return false;
+                    };
+                    if found_fps.contains(&fp) {
+                        return false;
+                    }
+                    // Last-name-first citation style ("Ekparinya Parinya"):
+                    // an ambiguous two-token name also matches in swapped
+                    // order, so it isn't a phantom.
+                    if is_ambiguous_two_token(a) {
+                        let swapped: Vec<&str> = a.split_whitespace().rev().collect();
+                        if crate::cache::author_fingerprint(&swapped.join(" "))
+                            .is_some_and(|sfp| found_fps.contains(&sfp))
+                        {
+                            return false;
+                        }
+                    }
+                    true
                 })
                 .count();
             // Complete-author databases (CrossRef, arXiv, OpenAlex, …) list
@@ -296,6 +313,61 @@ pub fn validate_authors_with_source(
                 phantom_count >= 3 && phantom_count * 4 > ref_authors.len()
             };
             if phantom_flagged {
+                return false;
+            }
+        }
+
+        // "Wrong co-authors" guard, for every list-length relation: a citation
+        // that keeps a real author but swaps or invents others (real title,
+        // real first author, fabricated co-authors) must not verify just
+        // because a single name overlaps.
+        //
+        // A cited author is a phantom only if it is a judgeable person name
+        // (see `judged_tokens`) and NONE of its name tokens occurs in any
+        // record name (tolerating one typo/transposition). This is blind to
+        // name order, initials and punctuation ("Tsai J" vs "J Tsai"), so it
+        // only fires on names with no counterpart at all. Legitimate "et al."
+        // truncation (all cited names on the record) has no phantoms.
+        //
+        //  * Complete sources: any single phantom is flagged.
+        //  * Incomplete sources (DBLP, OpenAlex): only when the record is at
+        //    least as long as the citation (a shorter one may simply omit
+        //    authors), and only with 2+ phantoms making up a majority.
+        //
+        // Skipped when the record itself looks unreliable: it lists
+        // organisations/venues (e.g. "National Institute of Standards and
+        // Technology (NIST)"), repeats an author, or has a garbled name
+        // ("... andNoach"). Comparing against such a record proves nothing.
+        if (complete_authors || found_authors.len() >= ref_authors.len())
+            && !found_authors.iter().any(|a| is_non_person(a))
+            && !record_looks_corrupt(found_authors)
+        {
+            let found_tokens: HashSet<String> =
+                found_authors.iter().flat_map(|a| name_tokens(a)).collect();
+            let token_phantoms = ref_authors
+                .iter()
+                .filter(|a| {
+                    let Some(toks) = judged_tokens(a) else {
+                        return false;
+                    };
+                    let hit = |t: &String| {
+                        found_tokens.contains(t)
+                            || (t.chars().count() >= 5
+                                && found_tokens
+                                    .iter()
+                                    .any(|f| f.chars().count() >= 5 && within_one_edit(t, f)))
+                    };
+                    // Also accept the name's tokens glued together
+                    // ("Das-Sarma" vs "DasSarma").
+                    !toks.iter().any(hit) && !found_tokens.contains(&toks.concat())
+                })
+                .count();
+            let flagged = if complete_authors {
+                token_phantoms >= 1
+            } else {
+                token_phantoms >= 2 && token_phantoms * 2 > ref_authors.len()
+            };
+            if flagged {
                 return false;
             }
         }
@@ -374,6 +446,190 @@ pub fn validate_authors_with_source(
 
         false
     }
+}
+
+/// Lowercased, diacritic-folded alphabetic tokens (length ≥ 2) of a name.
+/// Single-letter initials are too weak to be evidence either way; 2-letter
+/// tokens are kept because many surnames (Wu, Lu, Li) are that short.
+fn name_tokens(name: &str) -> Vec<String> {
+    // Drop apostrophes so "Andr’as" and "O'Brien" stay single tokens.
+    strip_diacritics(&name.replace(['\u{2019}', '\''], ""))
+        .to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|t| t.chars().count() >= 2)
+        // Fold German-style transliterations so "Tuexen"/"Tüxen" (→ "tuxen")
+        // and "Guerses"/"Gürses" agree.
+        .map(|t| t.replace("ue", "u").replace("oe", "o").replace("ae", "a"))
+        .collect()
+}
+
+/// Words that mark a string as an organisation, venue or title fragment
+/// rather than a person ("Pattern Recognition", "Qwen Team", "Computer
+/// Applications"), usually extraction artefacts in the cited author list.
+const NON_PERSON_WORDS: &[&str] = &[
+    "security",
+    "privacy",
+    "symposium",
+    "conference",
+    "proceedings",
+    "journal",
+    "transactions",
+    "workshop",
+    "ieee",
+    "acm",
+    "usenix",
+    "arxiv",
+    "preprint",
+    "recognition",
+    "pattern",
+    "cloud",
+    "computing",
+    "computer",
+    "vision",
+    "networks",
+    "systems",
+    "science",
+    "letters",
+    "review",
+    "magazine",
+    "press",
+    "university",
+    "institute",
+    "department",
+    "laboratory",
+    "corporation",
+    "inc",
+    "team",
+    "group",
+    "consortium",
+    "lab",
+    "labs",
+    "committee",
+    "foundation",
+    "association",
+    "organization",
+    "agency",
+    "ministry",
+    "report",
+    "technical",
+    "applications",
+    "application",
+    "process",
+    "lett",
+    "inf",
+    "cognition",
+    "national",
+    "commission",
+    "council",
+    "graphics",
+    "engineering",
+    "intelligence",
+    "dec",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "cvpr",
+    "iccv",
+    "eccv",
+    "neurips",
+    "nips",
+    "icml",
+    "iclr",
+    "ndss",
+    "ccs",
+    "sp",
+    "al",
+    "et",
+];
+
+/// True if the string looks like an organisation, venue or title fragment.
+fn is_non_person(name: &str) -> bool {
+    name.contains(['(', ')', '@'])
+        || name_tokens(name)
+            .iter()
+            .any(|t| NON_PERSON_WORDS.contains(&t.as_str()))
+}
+
+/// A record whose author list is visibly corrupt: the same author twice, or a
+/// word glued onto a name by a failed extraction ("Hsu andNoach").
+fn record_looks_corrupt(found_authors: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    for a in found_authors {
+        let key = name_tokens(a).join(" ");
+        if !key.is_empty() && !seen.insert(key) {
+            return true;
+        }
+        let b = a.as_bytes();
+        if (0..b.len().saturating_sub(4)).any(|i| {
+            (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+                && &b[i..i + 3] == b"and"
+                && b[i + 3].is_ascii_uppercase()
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Name tokens of a cited author we can fairly judge against a record, or
+/// `None` for strings we cannot (single tokens such as "Security" or glued
+/// "JacobDevlin", digits, abbreviated title fragments like "Inf. Process.
+/// Lett.", organisations/venues). Such entries never count as phantoms.
+fn judged_tokens(name: &str) -> Option<Vec<String>> {
+    if name.chars().any(|c| c.is_ascii_digit()) || is_non_person(name) {
+        return None;
+    }
+    // Spacing accent marks left by broken LaTeX/PDF extraction ("P˘as˘areanu").
+    if name.contains([
+        '\u{2d8}', '\u{b4}', '`', '^', '\u{a8}', '\u{2d9}', '\u{2c7}', '\u{b8}', '\u{af}',
+    ]) {
+        return None;
+    }
+    // "Inf.", "revisited." — an abbreviated word is not a person's name;
+    // only initials ("J.") and "Jr."/"Sr." end in a period.
+    if name.split_whitespace().any(|w| {
+        w.chars().count() > 3
+            && w.ends_with('.')
+            && !w.eq_ignore_ascii_case("jr.")
+            && !w.eq_ignore_ascii_case("sr.")
+    }) {
+        return None;
+    }
+    let toks = name_tokens(name);
+    (toks.len() >= 2).then_some(toks)
+}
+
+/// Edit distance ≤ 1 (substitution, insertion, deletion, or adjacent swap).
+fn within_one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b {
+        return true;
+    }
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    if a.len() == b.len() {
+        let d: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        return d.len() == 1
+            || (d.len() == 2 && d[1] == d[0] + 1 && a[d[0]] == b[d[1]] && a[d[1]] == b[d[0]]);
+    }
+    let (short, long) = if a.len() < b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let i = (0..short.len())
+        .find(|&i| short[i] != long[i])
+        .unwrap_or(short.len());
+    short[i..] == long[i + 1..]
 }
 
 /// A name is "ambiguous two-token" if it's exactly two whitespace-separated
@@ -666,6 +922,139 @@ mod tests {
         assert!(validate_authors_with_source(&cited, &real, false));
         // Backwards-compatible entry point stays lenient.
         assert!(validate_authors(&cited, &real));
+    }
+
+    #[test]
+    fn swapped_coauthors_flagged_regardless_of_length() {
+        let real = s(&[
+            "Ann Xavier",
+            "Ilia Shum",
+            "Tia Fan",
+            "Jay Hay",
+            "Nic Carl",
+            "Dan Fab",
+        ]);
+        let same_len = s(&[
+            "Ann Xavier",
+            "Jo Zhan",
+            "Mo Bal",
+            "Lu Berg",
+            "Max Fisch",
+            "Eve Kord",
+        ]);
+        let shorter = s(&["Ann Xavier", "Jo Zhan", "Mo Bal"]);
+        assert!(!validate_authors_with_source(&same_len, &real, true));
+        assert!(!validate_authors_with_source(&shorter, &real, true));
+        // DBLP-style truncated record (shorter than the citation): lenient.
+        let short_record = s(&["Ann Xavier"]);
+        assert!(validate_authors_with_source(&shorter, &short_record, false));
+        // DBLP-style: record not much shorter than the citation → flagged too.
+        assert!(!validate_authors_with_source(&same_len, &real, false));
+        // et-al truncation (all cited authors on the record) still verifies.
+        let et_al = s(&["Ann Xavier", "Ilia Shum"]);
+        assert!(validate_authors_with_source(&et_al, &real, true));
+        assert!(validate_authors_with_source(&et_al, &real, false));
+    }
+
+    #[test]
+    fn single_invented_coauthor_flagged_for_complete_source() {
+        let real = s(&["Ann Xavier", "Ilia Shum", "Tia Fan", "Jay Hay"]);
+        let swapped = s(&["Ann Xavier", "Ilia Shum", "Tia Fan", "Gus Fabrikant"]);
+        assert!(!validate_authors_with_source(&swapped, &real, true));
+        // DBLP-style: a single unmatched name is tolerated.
+        assert!(validate_authors_with_source(&swapped, &real, false));
+        // One-typo and transposition tolerance.
+        let typo = s(&["Ann Xavier", "Ilia Shum", "Tia Fan", "Jay Hya"]);
+        assert!(validate_authors_with_source(&typo, &real, true));
+    }
+
+    #[test]
+    fn extraction_noise_is_not_a_phantom() {
+        let real = s(&["Ann Xavier", "Ilia Shum", "Tia Fan"]);
+        for junk in [
+            "Privacy (SP)",
+            "Security",
+            "Computer Applications",
+            "JacobDevlin",
+            "revisited. Inf. Process. Lett.",
+            "Llama Team",
+            "AI @ Meta",
+            "Dec",
+        ] {
+            let cited = vec![
+                "Ann Xavier".to_string(),
+                "Ilia Shum".to_string(),
+                junk.to_string(),
+            ];
+            assert!(
+                validate_authors_with_source(&cited, &real, true),
+                "{junk} must not count as a phantom"
+            );
+        }
+        // Glued / apostrophe / hyphen variants of real names.
+        assert!(validate_authors_with_source(
+            &s(&["Ann Xavier", "N. Das-Sarma"]),
+            &s(&["Ann Xavier", "Nova DasSarma"]),
+            true
+        ));
+        assert!(validate_authors_with_source(
+            &s(&["Ann Xavier", "Andr’as Luk’acs"]),
+            &s(&["Ann Xavier", "András Lukács"]),
+            true
+        ));
+        // Organisation records disable the guard.
+        assert!(validate_authors_with_source(
+            &s(&["Peter Mell", "Timothy Grance"]),
+            &s(&[
+                "Commerce Department",
+                "National Institute of Standards (NIST)"
+            ]),
+            true
+        ));
+    }
+
+    #[test]
+    fn corrupt_records_and_garbled_cited_names_skip_the_guard() {
+        let cited = s(&["Ann Xavier", "Ilia Shum", "Gus Fabrikant"]);
+        // Duplicate author in the record.
+        let dup = s(&["Ann Xavier", "Ilia Shum", "Ilia Shum"]);
+        assert!(validate_authors_with_source(&cited, &dup, true));
+        // Word glued onto a record name.
+        let glued = s(&["Ann Xavier", "Ilia Shum andNoach", "Tia Fan"]);
+        assert!(validate_authors_with_source(&cited, &glued, true));
+        // Legit camel-case surnames are NOT treated as corruption.
+        let mc = s(&["Ann Xavier", "Ilia Shum", "Pat McCorry"]);
+        assert!(!validate_authors_with_source(&cited, &mc, true));
+        // LaTeX accent garble in the cited name.
+        assert!(validate_authors_with_source(
+            &s(&["Ann Xavier", "C. P\u{2d8}as\u{2d8}areanu"]),
+            &s(&["Ann Xavier", "Corina Pasareanu"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn transliterated_names_are_not_phantoms() {
+        assert!(validate_authors_with_source(
+            &s(&["G. Fairhurst", "M. Tuexen", "I. Ruengeler", "T. Voelker"]),
+            &s(&["G. Fairhurst", "M. Tüxen", "I. Rüngeler", "T. Völker"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn name_format_variants_are_not_phantoms() {
+        // Surname-first / initials-after formats must not look like swapped authors.
+        assert!(validate_authors_with_source(
+            &s(&["Wang Lei", "Long Yunhui"]),
+            &s(&["Lei Wang", "Yunhui Long", "Kai Chen"]),
+            true
+        ));
+        assert!(validate_authors_with_source(
+            &s(&["J Tsai", "AL Chien", "S Leung"]),
+            &s(&["Tsai J", "Chien AL", "Leung S"]),
+            true
+        ));
     }
 
     #[test]
