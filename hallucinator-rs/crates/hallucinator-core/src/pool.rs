@@ -263,15 +263,32 @@ pub(crate) fn find_phantom_mismatch(
             .iter()
             .filter_map(|a| crate::cache::author_fingerprint(a))
             .collect();
-        if found_fps.is_empty() || !found_fps.is_subset(&ref_fps) {
-            return None;
-        }
-        // The citation's extra authors (present in the citation, absent from
-        // this complete source). Flag only when *every* extra is corroborated
-        // by no other database — a genuine phantom rather than a co-author this
-        // source happened to miss.
-        let phantoms: Vec<&String> = ref_fps.difference(&found_fps).collect();
-        if !phantoms.is_empty() && phantoms.iter().all(|fp| !corroborated_fps.contains(*fp)) {
+        // Strict path: the record's roster is a strict subset of the citation
+        // and every extra cited author is corroborated by no other database —
+        // a genuine phantom rather than a co-author this source happened to
+        // miss.
+        let strict = !found_fps.is_empty() && found_fps.is_subset(&ref_fps) && {
+            let phantoms: Vec<&String> = ref_fps.difference(&found_fps).collect();
+            !phantoms.is_empty() && phantoms.iter().all(|fp| !corroborated_fps.contains(*fp))
+        };
+        // Name-variant-tolerant path: a changed first name or initial on a
+        // cited author breaks the strict-subset test even though the citation
+        // clearly describes this record plus fabricated authors. Cover the
+        // record by name tokens instead (see
+        // `complete_roster_contradicts_citation`).
+        let tolerant = !strict && {
+            let rosters: Vec<&[String]> = db_results
+                .iter()
+                .map(|d| d.found_authors.as_slice())
+                .filter(|a| !a.is_empty())
+                .collect();
+            crate::authors::complete_roster_contradicts_citation(
+                ref_authors,
+                &r.found_authors,
+                &rosters,
+            )
+        };
+        if strict || tolerant {
             Some(PhantomMismatch {
                 source: r.db_name.clone(),
                 found_authors: r.found_authors.clone(),
@@ -1664,6 +1681,75 @@ mod phantom_tests {
                 "DBLP",
                 &["Weitao Du", "Wei Chen", "Nanning Zheng", "Bin Shao"],
             ),
+        ];
+        assert!(find_phantom_mismatch(&dbr, &cited).is_none());
+    }
+
+    #[test]
+    fn flags_invented_author_despite_changed_first_name() {
+        // The citation has a fabricated co-author AND a wrong first name on a
+        // real one ("Rob Hay" vs "Jay Hay"), so the record is not a strict
+        // subset of the citation. DBLP verifies leniently; the complete source
+        // must still win because the citation covers the record by name and
+        // the invented author appears in no roster.
+        let cited = s(&[
+            "Ann Xavier",
+            "Ilia Shum",
+            "Tia Fan",
+            "Rob Hay",
+            "Gus Fabrikant",
+        ]);
+        let dbr = vec![
+            amismatch("arXiv", &["Ann Xavier", "Ilia Shum", "Tia Fan", "Jay Hay"]),
+            matched("DBLP", &["Ann Xavier", "Ilia Shum", "Tia Fan", "Jay Hay"]),
+        ];
+        assert!(find_phantom_mismatch(&dbr, &cited).is_some());
+    }
+
+    #[test]
+    fn name_variant_path_ignores_corroborated_extra_author() {
+        // "Gus Fabrikant" is listed by DBLP, so arXiv merely omitted a real
+        // co-author → no flag, even with the first-name variant.
+        let cited = s(&["Ann Xavier", "Ilia Shum", "Rob Hay", "Gus Fabrikant"]);
+        let dbr = vec![
+            amismatch("arXiv", &["Ann Xavier", "Ilia Shum", "Jay Hay"]),
+            matched(
+                "DBLP",
+                &["Ann Xavier", "Ilia Shum", "Jay Hay", "Gus Fabrikant"],
+            ),
+        ];
+        assert!(find_phantom_mismatch(&dbr, &cited).is_none());
+    }
+
+    #[test]
+    fn name_variant_path_ignores_different_paper_with_same_title() {
+        // arXiv returned a different paper (disjoint authors) → the citation
+        // does not cover it, so it is not authoritative.
+        let cited = s(&["Seny Kamara", "Charalampos Papamanthou", "Tom Roeder"]);
+        let dbr = vec![
+            amismatch("arXiv", &["Cong Zuo", "Shi-Feng Sun", "Joseph Liu"]),
+            matched(
+                "DBLP",
+                &["Seny Kamara", "Charalampos Papamanthou", "Tom Roeder"],
+            ),
+        ];
+        assert!(find_phantom_mismatch(&dbr, &cited).is_none());
+    }
+
+    #[test]
+    fn name_variant_path_ignores_extraction_noise_in_citation() {
+        // Venue/location fragments parsed as authors are not fabrications.
+        let cited = s(&[
+            "Ann Xavier",
+            "Ilia Shum",
+            "Privacy (SP)",
+            "Los Alamitos",
+            "CA",
+            "USA",
+        ]);
+        let dbr = vec![
+            amismatch("arXiv", &["Ann Xavier", "Ilia Shum", "Tia Fan"]),
+            matched("DBLP", &["Ann Xavier", "Ilia Shum", "Tia Fan"]),
         ];
         assert!(find_phantom_mismatch(&dbr, &cited).is_none());
     }
