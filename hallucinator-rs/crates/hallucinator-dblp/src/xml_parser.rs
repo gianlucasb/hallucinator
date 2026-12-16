@@ -8,6 +8,88 @@ use std::io::BufRead;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+/// Names of the HTML Latin-1 entities `&nbsp;` (U+00A0) .. `&yuml;` (U+00FF),
+/// in code point order. DBLP's `dblp.dtd` defines these (e.g. `&ouml;`).
+const LATIN1_NAMES: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro",
+    "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute",
+    "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute",
+    "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute",
+    "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
+    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde",
+    "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc",
+    "uuml", "yacute", "thorn", "yuml",
+];
+
+/// The characters for [`LATIN1_NAMES`]; every one is 2 bytes in UTF-8.
+const LATIN1_CHARS: &str = "\u{a0}¡¢£¤¥¦§¨©ª«¬\u{ad}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ";
+
+/// Other entities from `dblp.dtd` (HTML "special" and common symbol entities).
+const EXTRA_ENTITIES: &[(&str, &str)] = &[
+    ("OElig", "Œ"),
+    ("oelig", "œ"),
+    ("Scaron", "Š"),
+    ("scaron", "š"),
+    ("Yuml", "Ÿ"),
+    ("fnof", "ƒ"),
+    ("circ", "ˆ"),
+    ("tilde", "˜"),
+    ("ensp", "\u{2002}"),
+    ("emsp", "\u{2003}"),
+    ("thinsp", "\u{2009}"),
+    ("ndash", "–"),
+    ("mdash", "—"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("sbquo", "‚"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("bdquo", "„"),
+    ("dagger", "†"),
+    ("Dagger", "‡"),
+    ("bull", "•"),
+    ("hellip", "…"),
+    ("permil", "‰"),
+    ("prime", "′"),
+    ("Prime", "″"),
+    ("lsaquo", "‹"),
+    ("rsaquo", "›"),
+    ("euro", "€"),
+    ("trade", "™"),
+    ("larr", "←"),
+    ("rarr", "→"),
+    ("harr", "↔"),
+    ("minus", "−"),
+    ("infin", "∞"),
+    ("ne", "≠"),
+    ("le", "≤"),
+    ("ge", "≥"),
+];
+
+/// Resolve a named entity defined by `dblp.dtd`.
+///
+/// `unescape_with` replaces quick-xml's built-in handling, so the five
+/// predefined XML entities must be resolved here as well.
+fn resolve_dblp_entity(name: &str) -> Option<&'static str> {
+    match name {
+        "lt" => return Some("<"),
+        "gt" => return Some(">"),
+        "amp" => return Some("&"),
+        "apos" => return Some("'"),
+        "quot" => return Some("\""),
+        _ => {}
+    }
+    if let Some(i) = LATIN1_NAMES.iter().position(|n| *n == name) {
+        return LATIN1_CHARS.get(2 * i..2 * i + 2);
+    }
+    EXTRA_ENTITIES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| *v)
+}
+
 /// A publication extracted from the DBLP XML dump.
 #[derive(Debug)]
 pub struct Publication {
@@ -129,10 +211,13 @@ pub fn parse_xml<R: BufRead>(reader: R, mut on_pub: impl FnMut(Publication)) {
             }
 
             Ok(Event::Text(ref e)) => {
-                if reading.is_some()
-                    && let Ok(text) = e.unescape()
-                {
-                    text_buf.push_str(&text);
+                if reading.is_some() {
+                    // Resolve DTD-defined entities (&ouml; ...). On failure
+                    // (unknown entity), keep the raw text rather than dropping it.
+                    match e.unescape_with(resolve_dblp_entity) {
+                        Ok(text) => text_buf.push_str(&text),
+                        Err(_) => text_buf.push_str(&String::from_utf8_lossy(e.as_ref())),
+                    }
                 }
             }
 
@@ -204,6 +289,33 @@ pub fn parse_xml<R: BufRead>(reader: R, mut on_pub: impl FnMut(Publication)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dtd_entities_in_authors_and_titles() {
+        let xml = r#"<dblp><inproceedings key="x"><author>Ann One</author><author>Bea P&ouml;ppel</author><author>Cy Three</author><title>Caf&eacute; Things &amp; &szlig;&yuml; &#233;</title></inproceedings></dblp>"#;
+        let mut out = vec![];
+        parse_xml(xml.as_bytes(), |p| out.push(p));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].authors, ["Ann One", "Bea Pöppel", "Cy Three"]);
+        assert_eq!(out[0].title, "Café Things & ßÿ é");
+    }
+
+    #[test]
+    fn test_unknown_entity_kept_raw() {
+        let xml = r#"<dblp><article key="x"><author>A &bogus; B</author><title>T</title></article></dblp>"#;
+        let mut out = vec![];
+        parse_xml(xml.as_bytes(), |p| out.push(p));
+        assert_eq!(out[0].authors, ["A &bogus; B"]);
+    }
+
+    #[test]
+    fn test_latin1_table_consistent() {
+        assert_eq!(LATIN1_CHARS.chars().count(), 96);
+        assert_eq!(LATIN1_CHARS.len(), 192);
+        assert_eq!(resolve_dblp_entity("ouml"), Some("ö"));
+        assert_eq!(resolve_dblp_entity("yuml"), Some("ÿ"));
+        assert_eq!(resolve_dblp_entity("nbsp"), Some("\u{a0}"));
+    }
 
     #[test]
     fn test_parse_article() {
