@@ -27,23 +27,9 @@ pub fn extract_urls(text: &str) -> Vec<String> {
     // We apply this aggressively after the protocol is fixed.
     let text_fixed = fix_spaced_url_punctuation(&text_fixed);
 
-    // Fix URLs split across lines - multiple patterns:
-    //
-    // Pattern 1: Protocol split after colon: "https:\n//www.example.com"
-    static PROTOCOL_SPLIT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(https?):\s*\n\s*(//[^\s\]>]+)").unwrap());
-    let text_fixed = PROTOCOL_SPLIT.replace_all(&text_fixed, "$1:$2");
-
-    // Pattern 2: Domain split mid-word: "https://www.pytho\nn.org" or "https://www.julien\nverneaut.com"
-    // Match URL followed by newline and continuation that looks like domain/path (starts with lowercase letter)
-    static DOMAIN_SPLIT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(https?://[^\s\]>\n]+)\s*\n\s*([a-z][^\s\]>]*)").unwrap());
-    let text_fixed = DOMAIN_SPLIT.replace_all(&text_fixed, "$1$2");
-
-    // Pattern 3: Path continuation: URL continues with /path after newline
-    static PATH_SPLIT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(https?://[^\s\]>]+)\s*\n\s*(/[^\s\]>]*)").unwrap());
-    let text_fixed = PATH_SPLIT.replace_all(&text_fixed, "$1$2");
+    // Fix URLs split across lines (protocol, domain, path and fragment
+    // breaks). See `repair_url_line_breaks`.
+    let text_fixed = repair_url_line_breaks(&text_fixed);
 
     // URL regex that captures common URL patterns.
     //
@@ -102,6 +88,211 @@ pub fn extract_urls(text: &str) -> Vec<String> {
     }
 
     urls
+}
+
+/// Words that, at the start of a continuation line, mean the URL has ended
+/// and ordinary citation text follows ("... /repo\nand related tools").
+const URL_END_STOPWORDS: &[&str] = &[
+    "and",
+    "the",
+    "in",
+    "of",
+    "for",
+    "to",
+    "at",
+    "on",
+    "by",
+    "with",
+    "from",
+    "see",
+    "available",
+    "accessed",
+    "retrieved",
+    "last",
+    "visited",
+    "online",
+    "url",
+    "pp",
+    "vol",
+    "proc",
+    "proceedings",
+    "ieee",
+    "acm",
+    "arxiv",
+    "preprint",
+    "technical",
+    "report",
+    "tech",
+    "access",
+    "date",
+    "cited",
+    "web",
+    "page",
+    "pages",
+    "also",
+    "or",
+    "as",
+    "is",
+    "are",
+    "was",
+];
+
+/// Common TLDs and file extensions that plausibly continue a URL that was
+/// broken right after a `.`.
+const URL_TAIL_WORDS: &[&str] = &[
+    "com", "org", "net", "edu", "gov", "io", "html", "htm", "pdf", "php", "asp", "aspx", "txt",
+    "json", "xml", "md", "cc", "de", "uk", "fr", "co", "info", "html5", "jsp", "zip", "gz", "cfm",
+    "cgi", "shtml", "do", "action",
+];
+
+/// Rejoin URLs that were broken across lines.
+///
+/// LaTeX's `url` package (and PDF extraction) can break a URL after `/`, `.`,
+/// `-`, `_`, `?`, `=`, `&`, `#`, `%`, or in the middle of a word. A line break
+/// is removed when the previous line ends in a URL (`http(s)://…`) and the
+/// next line plausibly continues it:
+///
+/// - protocol split: `https:` + `//host`
+/// - previous line ends with a break character and the continuation does not
+///   look like a new sentence or reference marker
+/// - continuation starts with `/`
+/// - mid-token split: the continuation starts lowercase and itself looks like
+///   a URL tail (`rg/downloads`, `verneaut.com/en`)
+///
+/// It deliberately does not join when the continuation starts with a common
+/// word (`and`, `accessed`, …), a bibliography marker (`[12]`, `12.`), or a
+/// capitalised plain word after `.` (a new sentence).
+pub fn repair_url_line_breaks(text: &str) -> String {
+    if !text.contains('\n') {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        if let Some(prev) = out.last_mut()
+            && url_line_continues(prev, line)
+        {
+            let joined = format!("{}{}", prev.trim_end(), line.trim_start());
+            *prev = joined;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn url_line_continues(prev: &str, next: &str) -> bool {
+    let n = next.trim_start();
+    if n.is_empty() {
+        return false;
+    }
+    let Some(tok) = prev.split_whitespace().next_back() else {
+        return false;
+    };
+    let lower_full = tok.to_ascii_lowercase();
+
+    // The URL may be glued to a label ("arXiv:https://…", "Slides=https://…",
+    // "3https://…"), so locate the scheme inside the token.
+    let Some(start) = lower_full
+        .find("https://")
+        .or_else(|| lower_full.find("http://"))
+        .or_else(|| {
+            // Protocol split: "https:" / "http:" at the very end of the line.
+            ["https:", "http:"]
+                .iter()
+                .find(|p| lower_full.ends_with(*p))
+                .map(|p| lower_full.len() - p.len())
+        })
+    else {
+        return false;
+    };
+    let tok = &tok[start..];
+    let lower = tok.to_ascii_lowercase();
+
+    // Protocol split: "https:" + "//host".
+    if lower == "http:" || lower == "https:" {
+        return n.starts_with("//");
+    }
+
+    // Bibliography markers start a new entry: "[12] ...", "12. ...".
+    // (A bare number right after a URL ending in `/` is a URL tail like
+    // "2005/" + "304.", not a reference number: entries end with a period.)
+    if n.starts_with('[') || (is_numeric_ref_marker(n) && tok.ends_with('.')) {
+        return false;
+    }
+    if n.starts_with('/') {
+        return true;
+    }
+
+    let first = n.split_whitespace().next().unwrap_or("");
+    let first_word = first
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    if URL_END_STOPWORDS.contains(&first_word.as_str()) {
+        return false;
+    }
+    let Some(first_char) = first.chars().next() else {
+        return false;
+    };
+    let plain_capitalised_word =
+        first_char.is_uppercase() && first.chars().all(|c| c.is_alphabetic());
+    let last = tok.chars().last().unwrap_or(' ');
+
+    match last {
+        '/' => !plain_capitalised_word && url_safe_start(first_char),
+        '-' | '_' | '?' | '=' | '&' | '#' | '%' => url_safe_start(first_char),
+        '.' => {
+            // A period is also a sentence end, so be stricter. Continue when:
+            //  * the URL is still in its host part ("cdn." + "openai.com"):
+            //    a host label always follows a dot;
+            //  * a digit follows ("arxiv.org/abs/2403." + "16971");
+            //  * a lowercase token looks like a URL tail ("org", "jsp?id=1",
+            //    "com/path");
+            //  * a capitalised token has an interior dot and is not a plain
+            //    word ("LIPIcs." + "AFT.2023.18").
+            let host_only = lower
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.contains('/'));
+            let alnum_prefix: String = first.chars().take_while(|c| c.is_alphanumeric()).collect();
+            let alnum_prefix = alnum_prefix.to_ascii_lowercase();
+            (host_only && first_char.is_alphanumeric() && !plain_capitalised_word)
+                || first_char.is_ascii_digit()
+                || (first_char.is_lowercase()
+                    && (looks_like_url_tail(first)
+                        || URL_TAIL_WORDS.contains(&alnum_prefix.as_str())))
+                || (first_char.is_uppercase()
+                    && !plain_capitalised_word
+                    && looks_like_url_tail(first)
+                    && first.chars().any(|c| c.is_ascii_digit()))
+        }
+        c if c.is_alphanumeric() => first_char.is_lowercase() && looks_like_url_tail(first),
+        _ => false,
+    }
+}
+
+fn url_safe_start(c: char) -> bool {
+    c.is_alphanumeric() || "#%_~-.?=&:@".contains(c)
+}
+
+/// "rg/downloads", "verneaut.com/en": has a `/` or an interior `.` (not just
+/// a trailing sentence period).
+fn looks_like_url_tail(tok: &str) -> bool {
+    let t = tok.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '/');
+    t.contains('/')
+        || t.char_indices()
+            .any(|(i, c)| c == '.' && i > 0 && i + 1 < t.len())
+}
+
+/// `12.`, `12.\t`, `3)` at the start of a line: a numbered reference marker.
+fn is_numeric_ref_marker(n: &str) -> bool {
+    let digits = n.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return false;
+    }
+    let rest = &n[digits..];
+    match rest.chars().next() {
+        Some('.') | Some(')') => rest[1..].is_empty() || rest[1..].starts_with(char::is_whitespace),
+        _ => false,
+    }
 }
 
 /// Fix spaced punctuation within URL regions.
@@ -1139,6 +1330,108 @@ mod tests {
         assert_eq!(
             urls,
             vec!["https://www.sigsac.org/ccs/CCS2024/call-for-papers.html"]
+        );
+    }
+
+    #[test]
+    fn test_repair_url_line_breaks_issue_examples() {
+        // Break after `/` with a capitalised continuation containing a path.
+        assert_eq!(
+            extract_urls("https://example.org/spring05/\nBook/main.pdf"),
+            vec!["https://example.org/spring05/Book/main.pdf"]
+        );
+        // Break after `.` with a digit continuation.
+        assert_eq!(
+            extract_urls("see https://example.org/abs/2403.\n16971"),
+            vec!["https://example.org/abs/2403.16971"]
+        );
+        // Already-working lowercase continuation after `/`.
+        assert_eq!(
+            extract_urls("https://example.org/x/\npath"),
+            vec!["https://example.org/x/path"]
+        );
+        // Ordinary text after a URL must not be glued on.
+        assert_eq!(
+            extract_urls("https://github.com/org/repo\nand related tools"),
+            vec!["https://github.com/org/repo"]
+        );
+        // URL broken over several lines.
+        assert_eq!(
+            extract_urls("https://example.org/a/\nb/c-\nd/e.\nhtml Accessed"),
+            vec!["https://example.org/a/b/c-d/e.html"]
+        );
+    }
+
+    #[test]
+    fn test_repair_url_line_breaks_does_not_join_new_text() {
+        // Sentence end + new sentence.
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/page.\nThe authors"),
+            "https://example.org/page.\nThe authors"
+        );
+        // Next numbered / bracketed reference.
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/a.\n12. Next ref"),
+            "https://example.org/a.\n12. Next ref"
+        );
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/a/\n[13] Next ref"),
+            "https://example.org/a/\n[13] Next ref"
+        );
+        // Common trailing words after a URL ending in `/`.
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/\nAccessed 2021"),
+            "https://example.org/\nAccessed 2021"
+        );
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/\nAvailable online"),
+            "https://example.org/\nAvailable online"
+        );
+        // Lines that are not URLs are untouched.
+        assert_eq!(
+            repair_url_line_breaks("Some text ending in a slash/\nNext line"),
+            "Some text ending in a slash/\nNext line"
+        );
+        // Host labels broken after a dot, tail words with a query, and
+        // DOI-style capitalised continuations are joined.
+        assert_eq!(
+            repair_url_line_breaks("http://cdn.\nopenai.\ncom/x"),
+            "http://cdn.openai.com/x"
+        );
+        assert_eq!(
+            repair_url_line_breaks(
+                "https://ieeexplore.ieee.org/stamp/stamp.\njsp?arnumber=5416728"
+            ),
+            "https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=5416728"
+        );
+        assert_eq!(
+            repair_url_line_breaks("https://doi.org/10.4230/LIPIcs.\nAFT.2023.18"),
+            "https://doi.org/10.4230/LIPIcs.AFT.2023.18"
+        );
+        // Bare number after a trailing slash is a URL tail; after a period
+        // it is the next reference's number.
+        assert_eq!(
+            repair_url_line_breaks("https://eprint.iacr.org/2005/\n304."),
+            "https://eprint.iacr.org/2005/304."
+        );
+        // URL glued to a preceding label.
+        assert_eq!(
+            repair_url_line_breaks("arXiv:https://x.org/doi/\npdf/10.1002/a.b"),
+            "arXiv:https://x.org/doi/pdf/10.1002/a.b"
+        );
+        assert_eq!(
+            repair_url_line_breaks("Slides=https:\n//vusec.net/wp/"),
+            "Slides=https://vusec.net/wp/"
+        );
+        // A sentence after a bare domain is not a host label.
+        assert_eq!(
+            repair_url_line_breaks("https://example.org.\nThe authors"),
+            "https://example.org.\nThe authors"
+        );
+        // A lowercase word after a sentence period is not a URL tail.
+        assert_eq!(
+            repair_url_line_breaks("https://example.org/page.\nretrieved later"),
+            "https://example.org/page.\nretrieved later"
         );
     }
 

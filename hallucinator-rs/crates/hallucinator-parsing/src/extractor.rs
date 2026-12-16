@@ -206,6 +206,12 @@ fn parse_single_reference(
     let doi = identifiers::extract_doi(ref_text);
     let arxiv_id = identifiers::extract_arxiv_id(ref_text);
 
+    // Rejoin URLs that LaTeX/PDF extraction broke across lines. Done once up
+    // front, while line breaks still exist, so that URL extraction, hyphenation
+    // fixing and the whitespace-normalized `raw_citation` all see the intact
+    // URL (not "https://example.org/ path").
+    let ref_text = &identifiers::repair_url_line_breaks(ref_text);
+
     // Extract non-academic URLs BEFORE hyphenation fixing, which can mangle URLs
     // by removing hyphens inside domain names (e.g., "Cisco-Talos" → "CiscoTalos")
     let urls = identifiers::extract_urls(ref_text);
@@ -280,18 +286,6 @@ fn parse_single_reference(
     let raw_citation = IEEE_PREFIX.replace(&raw_citation, "").to_string();
     static NUM_PREFIX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d+\.\s*").unwrap());
     let raw_citation = NUM_PREFIX.replace(&raw_citation, "").to_string();
-
-    // Second URL extraction pass: try extracting from the whitespace-normalized
-    // raw citation. PDF line breaks often split URLs (e.g., "https://example.org/\npath"
-    // becomes "https://example.org/ path" after normalization). The first pass may miss
-    // these, but after whitespace normalization the URL fragments are closer together.
-    let mut urls = urls;
-    if urls.is_empty() {
-        let extra_urls = identifiers::extract_urls(&raw_citation);
-        if !extra_urls.is_empty() {
-            urls = extra_urls;
-        }
-    }
 
     // A ref that reached this point via an identifier-only strong signal
     // (URL / DOI / arXiv with an empty title) goes out with `title = None`,
@@ -373,6 +367,21 @@ mod tests {
             }
             ParsedRef::Skip(..) => panic!("Expected a reference, got skip"),
         }
+    }
+
+    #[test]
+    fn test_raw_citation_has_no_space_inside_broken_url() {
+        let ext = ReferenceExtractor::new();
+        let ref_text = "[4] A. Author. Lecture notes on distributed systems. 2005.\nhttps://example.org/spring05/\nBook/main.pdf";
+        let (raw, urls) = match ext.parse_reference(ref_text, &[]) {
+            ParsedRef::Ref(r) => (r.raw_citation, r.urls),
+            ParsedRef::Skip(_, raw, _) => (raw, vec![]),
+        };
+        assert!(
+            raw.contains("https://example.org/spring05/Book/main.pdf"),
+            "raw_citation: {raw}"
+        );
+        assert!(urls.is_empty() || urls[0] == "https://example.org/spring05/Book/main.pdf");
     }
 
     #[test]

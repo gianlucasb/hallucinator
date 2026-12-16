@@ -63,7 +63,9 @@ pub use backend::{BackendError, PdfBackend};
 pub use cache::{DEFAULT_NEGATIVE_TTL, DEFAULT_POSITIVE_TTL, QueryCache};
 pub use orchestrator::{DbSearchResult, query_all_databases};
 pub use rate_limit::{DbQueryError, RateLimitedResult, RateLimiters};
-pub use text_utils::{extract_arxiv_id, extract_doi, extract_urls, get_query_words};
+pub use text_utils::{
+    extract_arxiv_id, extract_doi, extract_urls, get_query_words, repair_url_line_breaks,
+};
 
 /// A parsed reference extracted from a document.
 #[derive(Debug, Clone)]
