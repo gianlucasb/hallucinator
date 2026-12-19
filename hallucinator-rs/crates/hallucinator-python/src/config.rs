@@ -160,6 +160,9 @@ impl PyValidatorConfig {
                 self.cache_negative_ttl_secs,
             )),
             url_match: self.url_match,
+            // The Python bindings do not expose the local corpus.
+            local_corpus_path: None,
+            local_corpus_db: None,
         })
     }
 }
